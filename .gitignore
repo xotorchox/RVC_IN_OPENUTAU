@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 模型权重通过 GUI/CLI 在线下载到 models/，不提交到仓库
+models/*
+!models/.gitkeep
+
+# 构建输出不上传
+output/*
+!output/.gitkeep
+
+*.part
+*.log
+*.tmp
+Thumbs.db
+.DS_Store

@@ -524,7 +524,7 @@ def build_acoustic(luts):
     emph_tok_f = g.cast(emph_tok, TensorProto.FLOAT)
     emph_f = g.gather(emph_tok_f, frame_tok, axis=0, out="ac_emph_f")  # [T]
 
-    # ---- note_pitch from f0 (shifted -12 semitones) ----
+    # ---- note_pitch from f0 (same pitch as the score) ----
     Tminus1 = g.sub(T0, one)
     half_dur = g.div(dur_flat, two)  # [N]
     own_sample = g.add(starts, half_dur)  # [N]
@@ -534,8 +534,7 @@ def build_acoustic(luts):
     sample_idx = g.node("Where", [g.node("Equal", [cons_tok, one]), cons_sample, own_sample])
     sample_idx = g.node("Min", [g.node("Max", [sample_idx, zero]), Tminus1])  # [N]
     f0_flat = g.reshape(f0_in, g.i64([-1]))
-    f0_shift = g.mul(f0_flat, g.f32(0.5))  # [T]
-    f0_at = g.gather(f0_shift, sample_idx, axis=0)  # [N]
+    f0_at = g.gather(f0_flat, sample_idx, axis=0)  # [N]
     # midi = 69 + 12/ln2 * ln(f0/440)
     midi_f = g.add(g.mul(g.node("Log", [g.div(f0_at, g.f32(440.0))]), g.f32(12.0 / np.log(2.0))), g.f32(69.0))
     midi_i = g.cast(g.node("Round", [midi_f]), TensorProto.INT64)  # [N]
@@ -636,10 +635,9 @@ def build_vocoder(use_knn=True, index_ratio=0.75, protect=0.33, noise_scale=0.66
     twoT1 = g.unsqueeze(twoT, 0)  # [1] int64
     one1 = g.i64([1])
 
-    # f0 effective: shift -12 semitones, zero during rest / voiceless-zero mask
-    f0_shift = g.mul(f0_in, g.f32(0.5))
+    # f0 effective: keep original pitch, zero during rest / voiceless-zero mask
     keep = g.mul(g.sub(g.f32(1.0), rest), g.sub(g.f32(1.0), vzero))
-    f0_eff = g.mul(f0_shift, keep)  # [1,T]
+    f0_eff = g.mul(f0_in, keep)  # [1,T]
 
     # cv100 (2x nearest upsample) later; first KNN on 50fps cv if enabled
     if use_knn:

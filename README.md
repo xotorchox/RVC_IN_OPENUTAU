@@ -19,6 +19,7 @@ data/openutau/             英语 G2P 词典包
 models/                    在线下载的模型与用户选择的模型（已 .gitignore）
 output/                    构建结果输出目录（已 .gitignore）
 NOTICE-UtaiSynthesizer.md  UtaiSynthesizer 第三方声明
+LICENSE                    AGPL-3.0 全文
 LICENSE-UtaiSynthesizer.txt
 LICENSE-OpenUtau.txt
 ```
@@ -156,6 +157,7 @@ output/
 ## 协议与许可
 
 - **音源本身的条款**：由音源提供者决定。请在导入前自行确认；如果选择了对应的 `README.txt`，会原样复制到音库中，不修改内容。
-- **UtaiSynthesizer**：代码与相关权重遵循仓库中的 `NOTICE-UtaiSynthesizer.md` 和 `LICENSE-UtaiSynthesizer.txt`；模型权重仅供非商业使用，请勿删除这两个文件，也不要将模型权重提交到本仓库。`rvc_voicebank/rvc_v2.py` 与 `rvc_voicebank/rvc_convert.py` 中的 RVC 导出逻辑来自 UtaiSynthesizer converter（其 RVC 架构为 RVC-Project MIT 代码），具体声明见 `NOTICE-RVC-converter.md`。
+- **本仓库代码**：除另有说明外，按 GNU Affero General Public License v3.0（AGPL-3.0）分发，全文见根目录 `LICENSE`。`rvc_voicebank/rvc_v2.py` 与 `rvc_voicebank/rvc_convert.py` 中的 RVC 导出逻辑来自 UtaiSynthesizer converter（其 RVC 架构源自 RVC-Project MIT 代码），按 AGPL-3.0 分发；具体声明见 `NOTICE-RVC-converter.md` 和 `NOTICE-UtaiSynthesizer.md`。
+- **UtaiSynthesizer 模型权重**：不随本仓库分发；如在线下载，相关权重遵循 `NOTICE-UtaiSynthesizer.md` 和 `LICENSE-UtaiSynthesizer.txt`，仅非商业使用。
 - **OpenUtau 词典数据**：`data/openutau/g2p-arpabet-plus.zip` 来自 OpenUtau，遵循 `LICENSE-OpenUtau.txt`（MIT）。
 - 本仓库不包含 `score2cv_768.onnx`、RVC 音色模型或任何生成的音库文件，均需通过下载或用户自行提供。

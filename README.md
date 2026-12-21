@@ -69,6 +69,12 @@ python cli.py download-models --show-notice
 python cli.py download-models --accept-utai-license
 ```
 
+### 1.1 可选：使用自训练前端模型
+
+设置环境变量 `RVCVB_FRONTEND_ONNX` 指向符合 `self_tokens` / `self_durs` / `self_f0` 输入接口的 ONNX 声学前端后，构建时会跳过 Utai `score2cv_768.onnx` 的协议确认与下载，直接使用该前端生成 `acoustic.onnx`。未设置该环境变量时仍使用上面的 Utai 模型。
+
+可选环境变量 `RVCVB_AP_SAMPLE` 指向一个 44.1 kHz 呼吸采样 WAV；设置后 `AP` 帧会注入该呼吸声。
+
 ### 2. RVC 音色模型文件：由用户在 GUI 或 CLI 中选择
 
 标准 RVC 模型文件即可，不需要用户自己提前转 ONNX：

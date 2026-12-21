@@ -435,14 +435,21 @@ def build_acoustic(luts):
     t0 = time.time()
     src = onnx.load(SCORE2CV)
     orig_inputs = [i.name for i in src.graph.input]
-    expected = [
-        "phonemes", "note_pitch", "phone_dur", "note_dur", "note_to_phone",
-        "speaker_id", "lang_id", "phone_mask", "technique",
-    ]
-    assert set(orig_inputs) == set(expected), orig_inputs
-    rename = {n: "s2c_" + n for n in orig_inputs}
+    self_frontend = bool(os.environ.get("RVCVB_FRONTEND_ONNX"))
+    if self_frontend:
+        expected = ["self_tokens", "self_durs", "self_f0"]
+        assert set(orig_inputs) == set(expected), orig_inputs
+        rename = {"self_tokens": "ac_tok_flat", "self_durs": "ac_dur_flat", "self_f0": "ac_f0_flat"}
+    else:
+        expected = [
+            "phonemes", "note_pitch", "phone_dur", "note_dur", "note_to_phone",
+            "speaker_id", "lang_id", "phone_mask", "technique",
+        ]
+        assert set(orig_inputs) == set(expected), orig_inputs
+        rename = {n: "s2c_" + n for n in orig_inputs}
     src_nodes, src_inits, src_outputs = clone_graph_nodes(src, rename)
-    print("  score2cv cloned:", len(src_nodes), "nodes,", len(src_inits), "initializers, out", src_outputs)
+    print("  score2cv cloned:" if not self_frontend else "  self frontend cloned:",
+          len(src_nodes), "nodes,", len(src_inits), "initializers, out", src_outputs)
 
     g = G()
     V = VOCAB_SIZE
@@ -488,6 +495,12 @@ def build_acoustic(luts):
     rest_b = g.node("Equal", [tok_fr, g.i64(SP_ID)])
     rest_f = g.cast(rest_b, TensorProto.FLOAT, "ac_rest_f")  # [T]
     air_b = g.node("Equal", [tok_fr, g.i64(AP_ID)])  # [T]
+    if self_frontend:
+        # self-trained frontend takes per-frame F0 (Hz), zeroed on rests / breaths
+        f0_self_raw = g.reshape(f0_in, g.i64([-1]))
+        keep_b = g.node("Not", [g.node("Or", [rest_b, air_b])])
+        keep_f = g.cast(keep_b, TensorProto.FLOAT)
+        g.mul(f0_self_raw, keep_f, "ac_f0_flat")
 
     # group info (word_div = 1 per token? no: we don't have word_div here; use synthetic group = per token)
     # For acoustic we only need token spans via cum/starts; word_dur array not needed.
@@ -522,57 +535,62 @@ def build_acoustic(luts):
     vzero_f = g.cast(g.node("Or", [v_in2, air_b]), TensorProto.FLOAT, "ac_vzero_f")  # [T]
     emph_tok = g.node("And", [g.node("Equal", [vl_tok, one]), g.node("Equal", [cons_tok, one])])
     emph_tok_f = g.cast(emph_tok, TensorProto.FLOAT)
-    emph_f = g.gather(emph_tok_f, frame_tok, axis=0, out="ac_emph_f")  # [T]
+    emph_f0 = g.gather(emph_tok_f, frame_tok, axis=0)  # [T]
+    # Encode AP frames as 2.0 in the emph aux channel so the vocoder can inject the
+    # user-provided breath sample (0=normal, 1=voiceless consonant, 2=AP breath).
+    emph_f = g.node("Where", [air_b, g.f32(2.0), emph_f0], "ac_emph_f")
 
     # ---- note_pitch from f0 (same pitch as the score) ----
-    Tminus1 = g.sub(T0, one)
-    half_dur = g.div(dur_flat, two)  # [N]
-    own_sample = g.add(starts, half_dur)  # [N]
-    next_dur = g.gather(dur_flat, nxt_phone, axis=0)  # [N]
-    next_start = g.node("Min", [cum, Tminus1])  # [N]
-    cons_sample = g.add(next_start, g.div(next_dur, two))  # [N]
-    sample_idx = g.node("Where", [g.node("Equal", [cons_tok, one]), cons_sample, own_sample])
-    sample_idx = g.node("Min", [g.node("Max", [sample_idx, zero]), Tminus1])  # [N]
-    f0_flat = g.reshape(f0_in, g.i64([-1]))
-    f0_at = g.gather(f0_flat, sample_idx, axis=0)  # [N]
-    # midi = 69 + 12/ln2 * ln(f0/440)
-    midi_f = g.add(g.mul(g.node("Log", [g.div(f0_at, g.f32(440.0))]), g.f32(12.0 / np.log(2.0))), g.f32(69.0))
-    midi_i = g.cast(g.node("Round", [midi_f]), TensorProto.INT64)  # [N]
-    rest_tok = g.node("Or", [g.node("Equal", [tokens_flat, g.i64(SP_ID)]), g.node("Equal", [tokens_flat, g.i64(AP_ID)])])
-    note_pitch = g.node("Where", [rest_tok, zero, midi_i])  # [N]
-    note_pitch_2d = g.reshape(note_pitch, g.i64([1, -1]), rename["note_pitch"])
+    if not self_frontend:
+        Tminus1 = g.sub(T0, one)
+        half_dur = g.div(dur_flat, two)  # [N]
+        own_sample = g.add(starts, half_dur)  # [N]
+        next_dur = g.gather(dur_flat, nxt_phone, axis=0)  # [N]
+        next_start = g.node("Min", [cum, Tminus1])  # [N]
+        cons_sample = g.add(next_start, g.div(next_dur, two))  # [N]
+        sample_idx = g.node("Where", [g.node("Equal", [cons_tok, one]), cons_sample, own_sample])
+        sample_idx = g.node("Min", [g.node("Max", [sample_idx, zero]), Tminus1])  # [N]
+        f0_flat = g.reshape(f0_in, g.i64([-1]))
+        f0_at = g.gather(f0_flat, sample_idx, axis=0)  # [N]
+        # midi = 69 + 12/ln2 * ln(f0/440)
+        midi_f = g.add(g.mul(g.node("Log", [g.div(f0_at, g.f32(440.0))]), g.f32(12.0 / np.log(2.0))), g.f32(69.0))
+        midi_i = g.cast(g.node("Round", [midi_f]), TensorProto.INT64)  # [N]
+        rest_tok = g.node("Or", [g.node("Equal", [tokens_flat, g.i64(SP_ID)]), g.node("Equal", [tokens_flat, g.i64(AP_ID)])])
+        note_pitch = g.node("Where", [rest_tok, zero, midi_i])  # [N]
+        note_pitch_2d = g.reshape(note_pitch, g.i64([1, -1]), rename["note_pitch"])
 
-    # ---- pitch-group id, note_dur, note_to_phone ----
-    prev_idx = g.node("Max", [g.sub(idx_tok, one), zero])
-    prev_pitch = g.gather(note_pitch, prev_idx, axis=0)
-    neq = g.node("Not", [g.node("Equal", [note_pitch, prev_pitch])])
-    chg = g.cast(neq, TensorProto.INT64)
-    is0 = g.node("Equal", [idx_tok, zero])
-    chg = g.node("Where", [is0, one, chg])  # [N]
-    gidp = g.sub(g.node("CumSum", [chg, g.i64(0)]), one)  # [N]
-    G0 = g.reduce_sum(chg, [0], keepdims=0)  # scalar
-    zerosG = g.node("ConstantOfShape", [g.unsqueeze(G0, 0)], value=numpy_helper.from_array(np.array([0.0], dtype=np.float32)))
-    group_frames = g.node("ScatterND", [zerosG, g.unsqueeze(gidp, 1), g.cast(dur_flat, TensorProto.FLOAT)], reduction="add")
-    nd_f = g.gather(group_frames, gidp, axis=0)  # [N] float
-    note_dur_2d = g.reshape(g.cast(nd_f, TensorProto.INT64), g.i64([1, -1]), rename["note_dur"])
-    n2p_2d = g.reshape(gidp, g.i64([1, -1]), rename["note_to_phone"])
+        # ---- pitch-group id, note_dur, note_to_phone ----
+        prev_idx = g.node("Max", [g.sub(idx_tok, one), zero])
+        prev_pitch = g.gather(note_pitch, prev_idx, axis=0)
+        neq = g.node("Not", [g.node("Equal", [note_pitch, prev_pitch])])
+        chg = g.cast(neq, TensorProto.INT64)
+        is0 = g.node("Equal", [idx_tok, zero])
+        chg = g.node("Where", [is0, one, chg])  # [N]
+        gidp = g.sub(g.node("CumSum", [chg, g.i64(0)]), one)  # [N]
+        G0 = g.reduce_sum(chg, [0], keepdims=0)  # scalar
+        zerosG = g.node("ConstantOfShape", [g.unsqueeze(G0, 0)], value=numpy_helper.from_array(np.array([0.0], dtype=np.float32)))
+        group_frames = g.node("ScatterND", [zerosG, g.unsqueeze(gidp, 1), g.cast(dur_flat, TensorProto.FLOAT)], reduction="add")
+        nd_f = g.gather(group_frames, gidp, axis=0)  # [N] float
+        note_dur_2d = g.reshape(g.cast(nd_f, TensorProto.INT64), g.i64([1, -1]), rename["note_dur"])
+        n2p_2d = g.reshape(gidp, g.i64([1, -1]), rename["note_to_phone"])
 
     # ---- score2cv inputs ----
-    # phonemes / phone_dur are base phone ids (0..V-1); language is derived from the block index.
-    phon_2d = g.reshape(tokens_flat, g.i64([1, -1]), rename["phonemes"])
-    pdur_2d = g.reshape(dur_in, g.i64([1, -1]), rename["phone_dur"])
-    spk = g.init("ac_spk", np.array([SPEAKER_ID], dtype=np.int64), np.int64)
-    lang_f = g.cast(tok_block, TensorProto.FLOAT)
-    lang_max = g.node("ReduceMax", [lang_f], keepdims=0)
-    lang_t = g.reshape(g.cast(lang_max, TensorProto.INT64), g.i64([1]), rename["lang_id"])
-    spk_t = g.node("Identity", [spk], rename["speaker_id"])
-    pmask = g.node("Equal", [tokens_in, tokens_in], rename["phone_mask"])  # bool [1,N]
-    sh_tok = g.node("Shape", [tokens_in])  # [2]
-    d0 = g.slice1(sh_tok, 0, 1, 0)
-    d1 = g.slice1(sh_tok, 1, 2, 0)
-    d7 = g.i64([7])
-    tshape = g.concat([d0, d1, d7], axis=0)
-    tech = g.node("ConstantOfShape", [tshape], rename["technique"], value=numpy_helper.from_array(np.array([0.0], dtype=np.float32)))
+    if not self_frontend:
+        # phonemes / phone_dur are base phone ids (0..V-1); language is derived from the block index.
+        phon_2d = g.reshape(tokens_flat, g.i64([1, -1]), rename["phonemes"])
+        pdur_2d = g.reshape(dur_in, g.i64([1, -1]), rename["phone_dur"])
+        spk = g.init("ac_spk", np.array([SPEAKER_ID], dtype=np.int64), np.int64)
+        lang_f = g.cast(tok_block, TensorProto.FLOAT)
+        lang_max = g.node("ReduceMax", [lang_f], keepdims=0)
+        lang_t = g.reshape(g.cast(lang_max, TensorProto.INT64), g.i64([1]), rename["lang_id"])
+        spk_t = g.node("Identity", [spk], rename["speaker_id"])
+        pmask = g.node("Equal", [tokens_in, tokens_in], rename["phone_mask"])  # bool [1,N]
+        sh_tok = g.node("Shape", [tokens_in])  # [2]
+        d0 = g.slice1(sh_tok, 0, 1, 0)
+        d1 = g.slice1(sh_tok, 1, 2, 0)
+        d7 = g.i64([7])
+        tshape = g.concat([d0, d1, d7], axis=0)
+        tech = g.node("ConstantOfShape", [tshape], rename["technique"], value=numpy_helper.from_array(np.array([0.0], dtype=np.float32)))
 
     # append cloned score2cv nodes/initializers
     for ini in src_inits:
@@ -766,7 +784,9 @@ def build_vocoder(use_knn=True, index_ratio=0.75, protect=0.33, noise_scale=0.66
     d1 = g.mul(g.mul(rest1, g.sub(g.f32(1.0), has_nr)), has_nr2)
     gate_f = g.add(g.sub(g.f32(1.0), rest1), g.add(g.mul(d0, g.f32(0.75)), g.mul(d1, g.f32(0.25))), "vc_gate_f")  # [T]
     emph_flat = g.reshape(emph, g.i64([-1]))  # [T]
-    em_gain_f = g.add(g.f32(1.0), g.mul(emph_flat, g.f32(10.0 ** (2.5 / 20.0) - 1.0)), "vc_emg_f")  # [T]
+    # Only real voiceless consonants (emph==1) get the +2.5 dB emphasis; emph==2 marks AP.
+    emph_bin = g.node("Where", [g.node("Equal", [emph_flat, g.f32(1.0)]), g.f32(1.0), g.f32(0.0)], "vc_emph_bin")
+    em_gain_f = g.add(g.f32(1.0), g.mul(emph_bin, g.f32(10.0 ** (2.5 / 20.0) - 1.0)), "vc_emg_f")  # [T]
     gain_f = g.mul(gate_f, em_gain_f)  # [T]
 
     # expand per-frame gain to 882 samples/frame (44.1 kHz)
@@ -779,7 +799,41 @@ def build_vocoder(use_knn=True, index_ratio=0.75, protect=0.33, noise_scale=0.66
     gsamp = g.reshape(gexp, shpL)  # [1,L]
     # audio already [L] -> reshape [1,L] to broadcast
     audio2 = g.reshape(audio, shpL)
-    out = g.mul(audio2, gsamp, "wave_out")  # [1,L]
+    out_base = g.mul(audio2, gsamp)
+
+    # ---- AP breath sample injection (user-recorded, self-provided) ----
+    # The acoustic graph sets emph==2 on AP frames. Replace the (near-silent) RVC
+    # unvoiced output on those frames with a pre-scaled breath clip, looping the clip
+    # for very long AP notes. A 12 ms smoothed mask keeps note boundaries click-free.
+    ap_sample_path = os.environ.get("RVCVB_AP_SAMPLE", os.path.join(ROOT, "data", "ap_breath_user.wav"))
+    if os.path.exists(ap_sample_path):
+        import soundfile as sf
+        ap_wav, ap_sr = sf.read(ap_sample_path, dtype="float32")
+        ap_wav = np.asarray(ap_wav, dtype=np.float32).reshape(-1)
+        if ap_sr != OUT_SAMPLE_RATE:
+            raise ValueError(f"AP sample must be {OUT_SAMPLE_RATE} Hz, got {ap_sr}")
+        ap_f = g.node("Where", [g.node("Equal", [emph_flat, g.f32(2.0)]), g.f32(1.0), g.f32(0.0)], "vc_ap_f")
+        ap3 = g.unsqueeze(g.unsqueeze(ap_f, 0), 2)  # [1,T,1]
+        ap_exp = g.expand_to(ap3, shp_out)  # [1,T,882]
+        ap_s = g.reshape(ap_exp, shpL, "vc_ap_s")  # [1,L]
+        klen = 529  # ~12 ms at 44.1 kHz
+        ker = np.hanning(klen + 2)[1:-1].astype(np.float32)
+        ker = (ker / ker.sum()).reshape(1, 1, klen)
+        ker_init = g.init("ap_fade_k", ker, np.float32)
+        ap_sm = g.node("Conv", [g.reshape(ap_s, g.i64([1, 1, -1])), ker_init], "vc_ap_sm", auto_pad="SAME_UPPER")
+        ap_sm = g.reshape(ap_sm, shpL)
+        ap_buf = g.init("ap_clip", ap_wav, np.float32)
+        n_ap = g.i64(len(ap_wav))
+        ap_cum = g.node("CumSum", [ap_s, g.i64(1)], "vc_ap_cum")  # [1,L]
+        pos0 = g.node("Max", [g.sub(ap_cum, g.f32(1.0)), g.f32(0.0)], "vc_ap_pos0")
+        posi = g.cast(pos0, TensorProto.INT64, "vc_ap_posi")
+        posm = g.node("Mod", [posi, n_ap], "vc_ap_posm")
+        clip_vals = g.gather(ap_buf, posm, axis=0, out="vc_ap_clip_vals")  # [1,L]
+        ap_wave = g.mul(clip_vals, ap_sm, "vc_ap_wave")
+        base_ap = g.mul(out_base, g.sub(g.f32(1.0), ap_sm), "vc_ap_base")
+        out = g.add(base_ap, ap_wave, "wave_out")
+    else:
+        out = g.node("Identity", [out_base], "wave_out")
     m = make_model(
         g,
         [vi_mel, vi_f0],
@@ -864,6 +918,8 @@ def build_dsdict_ja(vocab, luts):
     add("SP", ["SP"])
     add("AP", ["AP"])
     add("ap", ["AP"])
+    add("br", ["AP"])
+    add("BR", ["AP"])
     # English letters used as standalone romaji in UST
     for ch, ph in [("a", ["a"]), ("i", ["i"]), ("u", ["ɯ"]), ("e", ["e"]), ("o", ["o"])]:
         add(ch, ph)
@@ -908,6 +964,8 @@ def build_dsdict_zh(vocab, luts):
     entries.setdefault("r", ["SP"])
     entries.setdefault("SP", ["SP"])
     entries.setdefault("AP", ["AP"])
+    entries.setdefault("br", ["AP"])
+    entries.setdefault("BR", ["AP"])
     lines = _symbol_lines(vocab, luts)
     lines += _entry_lines(entries)
     print(f"  [zh] {len(entries)} pinyin entries")
@@ -1022,6 +1080,8 @@ def build_dsdict_en(vocab, luts):
     # Uppercase AP/SP are DiffSinger control phonemes (breath / silence), not English words.
     # Exact-match wins before OpenUtau's lowercase fallback (which maps "ap" to the English word).
     entries.setdefault("AP", ["AP"])
+    entries.setdefault("br", ["AP"])
+    entries.setdefault("BR", ["AP"])
     entries.setdefault("SP", ["SP"])
     entries.setdefault("R", ["SP"])
 
@@ -1084,6 +1144,8 @@ def build_dsdict_mfa(vocab, luts, lang):
             entries[word] = ipa
     entries.setdefault("SP", ["SP"])
     entries.setdefault("AP", ["AP"])
+    entries["br"] = ["AP"]
+    entries["BR"] = ["AP"]
     entries.setdefault("R", ["SP"])
     entries.setdefault("r", ["SP"])
     entries.setdefault("ap", ["AP"])
@@ -1111,6 +1173,8 @@ def build_dsdict_ko(vocab, luts):
     entries = {
         "SP": ["SP"],
         "AP": ["AP"],
+        "br": ["AP"],
+        "BR": ["AP"],
         "R": ["SP"],
         "r": ["SP"],
         "ap": ["AP"],
@@ -1347,13 +1411,16 @@ def build_voicebank(out_dir, score2cv, rvc_onnx, rvc_index="", avatar="", portra
                     only="", use_knn=True, knn_ratio=0.75, protect=0.33):
     """Build one FP32 voicebank directory. Returns the output directory."""
     global SCORE2CV, RVC_ONNX, RVC_INDEX, RVC_AVATAR, RVC_PORTRAIT
-    SCORE2CV = os.path.abspath(score2cv)
+    frontend_env = os.environ.get("RVCVB_FRONTEND_ONNX", "")
+    SCORE2CV = os.path.abspath(frontend_env if frontend_env else score2cv)
     RVC_ONNX = os.path.abspath(rvc_onnx) if rvc_onnx else ""
     RVC_INDEX = os.path.abspath(rvc_index) if rvc_index else ""
     RVC_AVATAR = os.path.abspath(avatar) if avatar else ""
     RVC_PORTRAIT = os.path.abspath(portrait) if portrait else ""
 
     if not os.path.isfile(SCORE2CV):
+        if frontend_env:
+            raise FileNotFoundError(f"找不到自训练前端模型: {SCORE2CV}")
         raise FileNotFoundError(f"找不到 score2cv 模型: {SCORE2CV}（请先在 GUI/CLI 中同意协议并下载）")
     if not skip_models:
         if not RVC_ONNX or not os.path.isfile(RVC_ONNX):

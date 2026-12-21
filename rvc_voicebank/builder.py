@@ -148,7 +148,10 @@ def build_all(out_root=None,
     if "fp32" not in precisions:
         precisions = ("fp32",) + precisions
 
-    score2cv = ensure_utai_model(log=log)
+    if os.environ.get("RVCVB_FRONTEND_ONNX"):
+        score2cv = os.environ["RVCVB_FRONTEND_ONNX"]
+    else:
+        score2cv = ensure_utai_model(log=log)
 
     out_root = os.path.abspath(out_root or DEFAULT_OUTPUT_ROOT)
     folder_id = sanitize_folder_id(folder_id or name)
